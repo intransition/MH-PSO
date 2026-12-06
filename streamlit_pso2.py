@@ -1,375 +1,417 @@
-# streamlit_pso.py
-# PSO Optimizer — Convergence, Pareto, APSO, 3D Surfaces, Plotly + CSV export
-# Summary of features & recent changes (from this chat iteration):
-# - Vanilla PSO with choice of gbest/lbest topology, configurable swarm/iterations/c1/c2/r1/r2.
-# - Added **APSO** variant (adaptive w, c1, c2) with parameter traces over time.
-# - Benchmarks: Sphere, Rastrigin, Sinusoidal, **Rosenbrock**, **Griewank** with sensible bounds.
-# - Visuals: convergence (Matplotlib + Plotly), optional 2D Pareto (any two objectives),
-#   **3D surface preview** of selected benchmark (Plotly Surface using first two dims).
-# - Data outputs: **CSV download buttons** for history, parameter traces, fitness table,
-#   and (if computed) Pareto swarm points & Pareto front.
-# - UI toggles: Plotly versions, Pareto on/off, APSO on/off, 3D surface on/off.
-# - This file has been iteratively refined per your requests in this session.
+# streamlit_pso2.py
+# PSO explorer: convergence over several seeds, adaptive-parameter variant,
+# 3D benchmark surface, optional 2-objective Pareto view, CSV export.
+#
+# Run:  uv run streamlit run streamlit_pso2.py
+#
+# Defaults follow the PSO literature (see README.md):
+#   w = 0.7298, c1 = c2 = 1.49618  (Clerc-Kennedy constriction written as inertia form)
+#   swarm 30, ring (lbest) or global (gbest) topology, velocity clamp 0.2 x range.
 
-import math
-from typing import Callable, Dict, Tuple, List
+import time
+from typing import Callable, Dict, Tuple
 
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import streamlit as st
-import matplotlib.pyplot as plt
-
-import plotly.express as px
 import plotly.graph_objs as go
+import streamlit as st
 
-# ------------------------------
-# Benchmark functions (minimization)
-# ------------------------------
-
-def sphere(x: np.ndarray) -> float:
-    return float(np.sum(x * x))
-
-
-def rastrigin(x: np.ndarray) -> float:
-    A = 10.0
-    n = x.size
-    return float(A * n + np.sum(x * x - A * np.cos(2 * np.pi * x)))
+# ------------------------------------------------------------------
+# Benchmark functions (minimisation), vectorised over the last axis:
+# x has shape (..., dim) and the result has shape (...).
+# ------------------------------------------------------------------
 
 
-def sinusoidal(x: np.ndarray) -> float:
-    return float(np.sum(np.sin(x) ** 2))
+def sphere(x: np.ndarray) -> np.ndarray:
+    return np.sum(x * x, axis=-1)
 
 
-def rosenbrock(x: np.ndarray) -> float:
-    # f(x) = sum_{i=1}^{n-1} [100 (x_{i+1} - x_i^2)^2 + (1 - x_i)^2]
-    return float(np.sum(100.0 * (x[1:] - x[:-1] ** 2) ** 2 + (1.0 - x[:-1]) ** 2))
+def rastrigin(x: np.ndarray) -> np.ndarray:
+    a = 10.0
+    return a * x.shape[-1] + np.sum(x * x - a * np.cos(2 * np.pi * x), axis=-1)
 
 
-def griewank(x: np.ndarray) -> float:
-    # f(x) = 1 + (1/4000) * sum(x_i^2) - prod(cos(x_i / sqrt(i)))
-    i = np.arange(1, x.size + 1)
-    return float(1.0 + (np.sum(x * x) / 4000.0) - np.prod(np.cos(x / np.sqrt(i))))
+def sinusoidal(x: np.ndarray) -> np.ndarray:
+    # Not a standard benchmark: global minimum 0 at every x_i = k*pi (many minima).
+    return np.sum(np.sin(x) ** 2, axis=-1)
 
-BENCHMARKS: Dict[str, Callable[[np.ndarray], float]] = {
+
+def rosenbrock(x: np.ndarray) -> np.ndarray:
+    return np.sum(
+        100.0 * (x[..., 1:] - x[..., :-1] ** 2) ** 2 + (1.0 - x[..., :-1]) ** 2, axis=-1
+    )
+
+
+def griewank(x: np.ndarray) -> np.ndarray:
+    i = np.arange(1, x.shape[-1] + 1)
+    return 1.0 + np.sum(x * x, axis=-1) / 4000.0 - np.prod(np.cos(x / np.sqrt(i)), axis=-1)
+
+
+BENCHMARKS: Dict[str, Callable[[np.ndarray], np.ndarray]] = {
     "Sphere": sphere,
     "Rastrigin": rastrigin,
-    "Sinusoidal": sinusoidal,
     "Rosenbrock": rosenbrock,
     "Griewank": griewank,
+    "Sinusoidal": sinusoidal,
 }
 
-DEFAULT_BOUNDS: Dict[str, Tuple[float, float]] = {
-    "Sphere": (-5.0, 5.0),
+# Standard search domains used in the benchmark literature.
+STANDARD_BOUNDS: Dict[str, Tuple[float, float]] = {
+    "Sphere": (-5.12, 5.12),
     "Rastrigin": (-5.12, 5.12),
-    "Sinusoidal": (-10.0, 10.0),
     "Rosenbrock": (-5.0, 10.0),
-    "Griewank": (-5.0, 5.0),  # classic is [-600,600], but [-5,5] is friendlier for demos
+    "Griewank": (-600.0, 600.0),
+    "Sinusoidal": (-10.0, 10.0),
 }
 
-# ------------------------------
-# Pareto utilities (2-objective)
-# ------------------------------
+# Global minimiser (for the info line) – all have f* = 0.
+OPTIMUM_TEXT: Dict[str, str] = {
+    "Sphere": "f* = 0 at x = (0, …, 0)",
+    "Rastrigin": "f* = 0 at x = (0, …, 0); many regular local minima",
+    "Rosenbrock": "f* = 0 at x = (1, …, 1); narrow curved valley",
+    "Griewank": "f* = 0 at x = (0, …, 0); ripples visible only at small scale",
+    "Sinusoidal": "f* = 0 wherever every x_i = kπ; many global minima",
+}
 
-def dominates(a: Tuple[float, float], b: Tuple[float, float]) -> bool:
-    return (a[0] <= b[0] and a[1] <= b[1]) and (a[0] < b[0] or a[1] < b[1])
+# ------------------------------------------------------------------
+# Pareto utilities (2 objectives, both minimised)
+# ------------------------------------------------------------------
 
 
 def pareto_front(points: np.ndarray) -> np.ndarray:
-    N = points.shape[0]
-    keep = np.ones(N, dtype=bool)
-    for i in range(N):
-        if not keep[i]:
-            continue
-        for j in range(N):
-            if i == j:
-                continue
-            if dominates((points[j, 0], points[j, 1]), (points[i, 0], points[i, 1])):
-                keep[i] = False
-                break
-    return np.nonzero(keep)[0]
+    """Indices of non-dominated points, sorted by the first objective."""
+    n = points.shape[0]
+    keep = np.ones(n, dtype=bool)
+    for i in range(n):
+        others = points[np.arange(n) != i]
+        dominated = np.any(
+            np.all(others <= points[i], axis=1) & np.any(others < points[i], axis=1)
+        )
+        keep[i] = not dominated
+    idx = np.nonzero(keep)[0]
+    return idx[np.argsort(points[idx, 0])]
 
-# ------------------------------
-# PSO core (vanilla)
-# ------------------------------
+
+# ------------------------------------------------------------------
+# PSO core
+# ------------------------------------------------------------------
+
 
 def pso_optimize(
-    f: Callable[[np.ndarray], float],
+    f: Callable[[np.ndarray], np.ndarray],
     dim: int,
     low: float,
     high: float,
     ns: int,
     iters: int,
+    w: float,
     c1: float,
     c2: float,
-    r_mode: str,
-    r_fixed: Tuple[float, float],
+    vmax_frac: float,
     topology: str,
     neigh_size: int,
-    inertia_w: float = 0.7,
+    r_mode: str = "random_each_step",
+    r_fixed: Tuple[float, float] = (0.5, 0.5),
+    adaptive: bool = False,
     seed: int = 42,
-    apso: bool = False,
-) -> Tuple[np.ndarray, float, List[float], np.ndarray, List[float], List[float], List[float]]:
+) -> dict:
     rng = np.random.default_rng(seed)
-    lows = np.full(dim, low)
-    highs = np.full(dim, high)
-    X = rng.uniform(lows, highs, size=(ns, dim))
-    V = np.zeros_like(X)
-    fitness = np.array([f(x) for x in X])
-    P = X.copy()
-    Pfit = fitness.copy()
-    g_idx = int(np.argmin(Pfit))
-    G = P[g_idx].copy()
-    Gfit = float(Pfit[g_idx])
-    best_history: List[float] = [Gfit]
-    # traces for APSO parameters (or constants if APSO disabled)
-    w_trace: List[float] = []
-    c1_trace: List[float] = []
-    c2_trace: List[float] = []
-    if topology == "lbest":
-        half = max(1, neigh_size // 2)
-        neighbors = [np.array([(i + d) % ns for d in range(-half, half + 1)]) for i in range(ns)]
+    span = high - low
+    X = rng.uniform(low, high, size=(ns, dim))
+    V = rng.uniform(-vmax_frac * span, vmax_frac * span, size=(ns, dim)) * 0.1
+    fit = f(X)
+    P, Pfit = X.copy(), fit.copy()
+    g = int(np.argmin(Pfit))
+    G, Gfit = P[g].copy(), float(Pfit[g])
+    history = [Gfit]
+    w_tr, c1_tr, c2_tr = [], [], []
 
+    if topology == "lbest":
+        k = max(1, neigh_size // 2)  # ring radius; neighbourhood includes the particle
+        neighbours = np.array([[(i + d) % ns for d in range(-k, k + 1)] for i in range(ns)])
+
+    vmax = vmax_frac * span
     for t in range(1, iters + 1):
         if r_mode == "random_each_step":
-            R1 = rng.random((ns, dim))
-            R2 = rng.random((ns, dim))
+            R1, R2 = rng.random((ns, dim)), rng.random((ns, dim))
         else:
-            r1_fixed, r2_fixed = r_fixed
-            R1 = np.full((ns, dim), r1_fixed)
-            R2 = np.full((ns, dim), r2_fixed)
+            R1 = np.full((ns, dim), r_fixed[0])
+            R2 = np.full((ns, dim), r_fixed[1])
 
-                # --- APSO adaptive parameters ---
-        w_curr, c1_curr, c2_curr = inertia_w, c1, c2
-        if apso:
-            w_max, w_min = max(0.4, inertia_w), 0.3
-            w_curr = w_max - (w_max - w_min) * (t / iters)
-            mean = np.mean(X, axis=0)
-            diversity = float(np.mean(np.sqrt(np.sum((X - mean) ** 2, axis=1))))
-            scale = 0.1 * float(np.mean(highs - lows))
-            if diversity < scale:
-                c1_curr, c2_curr = 1.2, 2.0
+        w_t, c1_t, c2_t = w, c1, c2
+        if adaptive:
+            # Linearly decreasing inertia 0.9 -> 0.4 (Shi & Eberhart 1998)
+            w_t = 0.9 - 0.5 * (t - 1) / max(1, iters - 1)
+            # Diversity switch: spread-out swarm -> favour personal best,
+            # collapsed swarm -> favour social best.
+            diversity = float(np.mean(np.linalg.norm(X - X.mean(axis=0), axis=1)))
+            if diversity < 0.1 * span:
+                c1_t, c2_t = 1.2, 2.0
             else:
-                c1_curr, c2_curr = 2.0, 1.2
+                c1_t, c2_t = 2.0, 1.2
 
         if topology == "gbest":
-            V = w_curr * V + c1_curr * R1 * (P - X) + c2_curr * R2 * (G - X)
+            social = G
         else:
-            L = np.zeros_like(X)
-            for i in range(ns):
-                neigh = neighbors[i]
-                local_idx = neigh[np.argmin(Pfit[neigh])]
-                L[i] = P[local_idx]
-            V = w_curr * V + c1_curr * R1 * (P - X) + c2_curr * R2 * (L - X)
+            local_best = neighbours[np.arange(ns), np.argmin(Pfit[neighbours], axis=1)]
+            social = P[local_best]
 
-        vmax = 0.2 * (highs - lows)
+        V = w_t * V + c1_t * R1 * (P - X) + c2_t * R2 * (social - X)
         V = np.clip(V, -vmax, vmax)
-        X = np.minimum(np.maximum(X + V, lows), highs)
-        fitness = np.array([f(x) for x in X])
-        improved = fitness < Pfit
-        P[improved] = X[improved]
-        Pfit[improved] = fitness[improved]
-        gi = int(np.argmin(Pfit))
-        if Pfit[gi] < Gfit:
-            Gfit = float(Pfit[gi])
-            G = P[gi].copy()
-        best_history.append(Gfit)
-        # record parameter traces
-        w_trace.append(w_curr if 'w_curr' in locals() else inertia_w)
-        c1_trace.append(c1_curr if 'c1_curr' in locals() else c1)
-        c2_trace.append(c2_curr if 'c2_curr' in locals() else c2)
-    return G, Gfit, best_history, X, w_trace, c1_trace, c2_trace
+        X = np.clip(X + V, low, high)
 
-# ------------------------------
+        fit = f(X)
+        better = fit < Pfit
+        P[better], Pfit[better] = X[better], fit[better]
+        g = int(np.argmin(Pfit))
+        if Pfit[g] < Gfit:
+            Gfit, G = float(Pfit[g]), P[g].copy()
+
+        history.append(Gfit)
+        w_tr.append(w_t)
+        c1_tr.append(c1_t)
+        c2_tr.append(c2_t)
+
+    return dict(best_x=G, best_f=Gfit, history=np.array(history), swarm=X,
+                w=np.array(w_tr), c1=np.array(c1_tr), c2=np.array(c2_tr))
+
+
+# ------------------------------------------------------------------
 # Streamlit UI
+# ------------------------------------------------------------------
 
-st.set_page_config(page_title="PSO Optimizer — GUI", layout="wide")
-st.title("PSO Optimizer — Convergence and Optional Pareto Analysis (with APSO)")
+st.set_page_config(page_title="PSO explorer", layout="wide")
+st.title("Particle Swarm Optimisation explorer")
+st.caption(
+    "Minimises a benchmark function with PSO, repeated over several random seeds, "
+    "and shows how the best value found evolves. Defaults follow the PSO literature."
+)
 
-# --- Sidebar form to avoid duplicate buttons and reruns ---
 with st.sidebar.form("pso_form"):
-    st.header("PSO Parameters")
-    dim = int(st.number_input("Dimensionality", min_value=1, value=2, key="dim_input"))
-    benchmark = st.selectbox("Benchmark function", list(BENCHMARKS.keys()), index=0, key="bench_select")
-    lo, hi = DEFAULT_BOUNDS[benchmark]
-    ns = int(st.number_input("Swarm size", min_value=2, value=30, key="swarm_input"))
-    neigh_size = int(st.number_input("Neighborhood size (for lbest)", min_value=1, value=3, key="neigh_input"))
-    iters = int(st.number_input("Iterations", min_value=1, value=10000, key="iters_input"))
-    c1 = float(st.number_input("Acceleration c1", value=1.5, step=0.1, key="c1_input"))
-    c2 = float(st.number_input("Acceleration c2", value=1.5, step=0.1, key="c2_input"))
-    r_mode = st.selectbox("Random vectors r1, r2", ["random_each_step", "fixed_scalars"], key="rmode_select")
-    if r_mode == "fixed_scalars":
-        r1_fixed = float(st.slider("r1 fixed scalar", 0.0, 1.0, 0.5, key="r1_slider"))
-        r2_fixed = float(st.slider("r2 fixed scalar", 0.0, 1.0, 0.5, key="r2_slider"))
-    else:
-        r1_fixed = 0.0
-        r2_fixed = 0.0
-    inertia_w = float(st.number_input("Inertia w", value=0.7, step=0.05, key="inertia_input"))
-    topology = st.selectbox("Topology", ["gbest", "lbest"], index=0, key="topology_select")
-    seed = int(st.number_input("Random seed", value=42, key="seed_input"))
+    st.header("Problem")
+    benchmark = st.selectbox("Benchmark function", list(BENCHMARKS), index=1)
+    dim = int(st.number_input("Dimensions", min_value=2, max_value=30, value=2,
+                              help="2 lets you compare with the 3D surface; 10–30 is a real test."))
+    std_bounds = st.checkbox("Use the function's standard search domain", value=True)
+    c_lo, c_hi = st.columns(2)
+    custom_lo = c_lo.number_input("Lower bound", value=-5.0, format="%.3f")
+    custom_hi = c_hi.number_input("Upper bound", value=5.0, format="%.3f")
 
-    # Toggles
-    apso_enabled = st.checkbox("Use APSO (adaptive parameters)", value=False, key="apso_toggle")
-    show_pareto = st.checkbox("Show Pareto Plot (optional)", value=False, key="pareto_toggle")
-    show_plotly = st.checkbox("Show Plotly versions of plots", value=True, key="plotly_toggle")
-    show_surface = st.checkbox("Show 3D surface preview of selected benchmark", value=True, key="surface_toggle")
+    st.header("Swarm")
+    ns = int(st.number_input("Swarm size", min_value=5, max_value=200, value=30,
+                             help="20–50 is the usual range."))
+    iters = int(st.number_input("Iterations", min_value=10, max_value=5000, value=200, step=50))
+    topology = st.selectbox("Topology", ["gbest", "lbest"],
+                            help="gbest: every particle follows the swarm best (fast). "
+                                 "lbest: ring of neighbours (slower, more robust on multimodal functions).")
+    neigh_size = int(st.number_input("Ring neighbourhood size (lbest)", min_value=3,
+                                     max_value=21, value=3, step=2,
+                                     help="Odd number, includes the particle itself."))
 
-    run = st.form_submit_button("Run PSO 🚀", type="primary", use_container_width=True, help="Execute optimization with current settings")
-show_plotly = st.sidebar.checkbox("Show Plotly versions of plots", value=True)
-show_surface = st.sidebar.checkbox("Show 3D surface preview of selected benchmark", value=True)
-run = st.sidebar.button("Run PSO 🚀")
+    st.header("Coefficients")
+    w = float(st.number_input("Inertia w", min_value=0.0, max_value=1.2, value=0.7298,
+                              step=0.01, format="%.4f"))
+    c1 = float(st.number_input("Cognitive c1", min_value=0.0, max_value=4.0, value=1.49618,
+                               step=0.05, format="%.5f"))
+    c2 = float(st.number_input("Social c2", min_value=0.0, max_value=4.0, value=1.49618,
+                               step=0.05, format="%.5f"))
+    vmax_frac = float(st.slider("Velocity clamp (fraction of the range)", 0.05, 1.0, 0.2, 0.05))
+    adaptive = st.checkbox("Adaptive parameters (overrides w, c1, c2)", value=False,
+                           help="w falls linearly 0.9 → 0.4; c1/c2 switch between "
+                                "2.0/1.2 and 1.2/2.0 depending on swarm diversity.")
+    r_mode = st.selectbox("Random factors r1, r2", ["random_each_step", "fixed_scalars"],
+                          help="fixed_scalars removes the randomness: for teaching only.")
+    c_r1, c_r2 = st.columns(2)
+    r1_fixed = float(c_r1.slider("r1 (fixed)", 0.0, 1.0, 0.5))
+    r2_fixed = float(c_r2.slider("r2 (fixed)", 0.0, 1.0, 0.5))
 
-# Adopt values from session_state (prevents duplicate widgets & keeps state consistent)
-apso_enabled = st.session_state.get("apso_toggle", False)
-show_pareto = st.session_state.get("pareto_toggle", False)
-show_plotly = st.session_state.get("plotly_toggle", True)
-show_surface = st.session_state.get("surface_toggle", True)
+    st.header("Runs")
+    n_runs = int(st.number_input("Independent runs (seeds)", min_value=1, max_value=50, value=10))
+    seed = int(st.number_input("First seed", min_value=0, value=42))
+    tol = float(st.number_input("Success threshold on f", min_value=0.0, value=1e-4,
+                                format="%.1e", help="A run succeeds if its best f is below this."))
 
-# Matplotlib convergence plot
-st.subheader("Best objective over iterations (convergence)")
-if apso_enabled:
-    st.caption("APSO enabled: inertia and trust parameters adapt using diversity- and schedule-based rules.")
-fig_hist, ax_hist = plt.subplots()
-ax_hist.set_xlabel("Iteration")
-ax_hist.set_ylabel("Best f")
+    st.header("Display")
+    log_y = st.checkbox("Log scale for f", value=True)
+    show_surface = st.checkbox("3D surface with final swarm", value=True)
+    show_pareto = st.checkbox("Pareto view (two benchmarks as objectives)", value=False)
+    names = list(BENCHMARKS)
+    obj1 = st.selectbox("Pareto objective 1", names, index=0)
+    obj2 = st.selectbox("Pareto objective 2", names, index=1)
 
-best_pos = None
-best_fit = None
-history: List[float] = []
-final_swarm = None
+    run = st.form_submit_button("Run PSO", type="primary", use_container_width=True)
 
+lo, hi = STANDARD_BOUNDS[benchmark] if std_bounds else (custom_lo, custom_hi)
+if hi <= lo:
+    st.error("Upper bound must be larger than lower bound.")
+    st.stop()
+
+HOW_TO = """
+- **Convergence**: best value found so far against iteration. The line is the median over
+  all runs, the band spans the 25th–75th percentiles. A flat band far above zero means the
+  swarm is stuck in a local minimum.
+- **Run statistics**: final best f per run (median, best, worst) and the share of runs
+  below the success threshold. One run proves little; compare settings on these numbers.
+- **3D surface**: the function over the first two coordinates (others fixed at 0), with
+  the final swarm of the best run and the best point found.
+- **Adaptive traces** (only when enabled): w, c1, c2 over the iterations.
+"""
+
+# Results live in session_state so that downloads and widget changes
+# do not wipe the page.
 if run:
     f = BENCHMARKS[benchmark]
-    best_pos, best_fit, history, final_swarm, w_trace, c1_trace, c2_trace = pso_optimize(
-        f=f, dim=dim, low=lo, high=hi, ns=ns, iters=iters, c1=c1, c2=c2,
-        r_mode=r_mode, r_fixed=(r1_fixed, r2_fixed), topology=topology,
-        neigh_size=neigh_size, inertia_w=inertia_w, seed=seed, apso=apso_enabled)
+    t0 = time.perf_counter()
+    runs = [
+        pso_optimize(f, dim, lo, hi, ns, iters, w, c1, c2, vmax_frac, topology, neigh_size,
+                     r_mode, (r1_fixed, r2_fixed), adaptive, seed + k)
+        for k in range(n_runs)
+    ]
+    st.session_state["res"] = dict(
+        runs=runs, elapsed=time.perf_counter() - t0, benchmark=benchmark, dim=dim,
+        lo=lo, hi=hi, tol=tol, seed=seed, topology=topology, adaptive=adaptive,
+    )
 
-    # ---- Matplotlib plots ----
-    ax_hist.plot(np.arange(len(history)), history)
-    st.pyplot(fig_hist)
+res = st.session_state.get("res")
+if res is None:
+    st.info("Set the parameters in the sidebar and press **Run PSO**.")
+    with st.expander("How to read the results", expanded=True):
+        st.markdown(HOW_TO)
+    st.stop()
 
-    # --- Parameter traces (Matplotlib) ---
-    st.subheader("APSO Parameter Traces (w, c1, c2)")
-    fig_param, ax_param = plt.subplots()
-    ax_param.set_xlabel("Iteration")
-    ax_param.set_ylabel("Value")
-    ax_param.plot(np.arange(1, len(w_trace)+1), w_trace, label="w")
-    ax_param.plot(np.arange(1, len(c1_trace)+1), c1_trace, label="c1")
-    ax_param.plot(np.arange(1, len(c2_trace)+1), c2_trace, label="c2")
-    ax_param.legend()
-    st.pyplot(fig_param)
+if (res["benchmark"], res["dim"], res["lo"], res["hi"]) != (benchmark, dim, lo, hi):
+    st.warning("Sidebar settings changed since the last run: press **Run PSO** to update.")
 
-    # ---- Plotly versions ----
-    if show_plotly:
-        st.subheader("Plotly — Convergence")
-        df_hist = pd.DataFrame({"iteration": np.arange(len(history)), "best_f": history})
-        fig_pl_hist = px.line(df_hist, x="iteration", y="best_f", title="Convergence (Best f)")
-        st.plotly_chart(fig_pl_hist, use_container_width=True)
+runs = res["runs"]
+f = BENCHMARKS[res["benchmark"]]
+H = np.vstack([r["history"] for r in runs])               # (runs, iters+1)
+finals = H[:, -1]
+best_k = int(np.argmin(finals))
+best = runs[best_k]
+floor = 1e-16
 
-        # Plotly parameter traces
-        st.subheader("Plotly — APSO Parameter Traces")
-        df_tr = pd.DataFrame({
-            "iteration": np.arange(1, len(w_trace)+1),
-            "w": w_trace,
-            "c1": c1_trace,
-            "c2": c2_trace,
-        })
-        fig_tr = go.Figure()
-        fig_tr.add_trace(go.Scatter(x=df_tr["iteration"], y=df_tr["w"], mode="lines", name="w"))
-        fig_tr.add_trace(go.Scatter(x=df_tr["iteration"], y=df_tr["c1"], mode="lines", name="c1"))
-        fig_tr.add_trace(go.Scatter(x=df_tr["iteration"], y=df_tr["c2"], mode="lines", name="c2"))
-        fig_tr.update_layout(title="APSO Parameters over Iterations", xaxis_title="Iteration", yaxis_title="Value")
-        st.plotly_chart(fig_tr, use_container_width=True)
+st.markdown(
+    f"**{res['benchmark']}**, {res['dim']} dimensions, domain [{res['lo']:g}, {res['hi']:g}] — "
+    f"{OPTIMUM_TEXT[res['benchmark']]}.  \n"
+    f"{len(runs)} runs, {res['topology']}, "
+    f"{'adaptive' if res['adaptive'] else 'fixed'} coefficients, {res['elapsed']:.2f} s."
+)
 
-    # ---- Optional 3D surface for the selected benchmark ----
-    if show_surface:
-        st.subheader("Plotly — 3D Surface of Selected Benchmark")
-        # Build a 2D slice for visualization: use first two dims; others fixed at 0
-        grid_n = 60
-        x_lin = np.linspace(lo, hi, grid_n)
-        y_lin = np.linspace(lo, hi, grid_n)
-        Xg, Yg = np.meshgrid(x_lin, y_lin)
-        Z = np.zeros_like(Xg)
-        for i in range(grid_n):
-            for j in range(grid_n):
-                vec = np.zeros(dim)
-                vec[0] = Xg[i, j]
-                if dim >= 2:
-                    vec[1] = Yg[i, j]
-                # remaining dims left at 0 for the slice
-                Z[i, j] = f(vec)
-        surf = go.Figure(data=[go.Surface(z=Z, x=Xg, y=Yg)])
-        surf.update_layout(scene=dict(xaxis_title="x1", yaxis_title="x2", zaxis_title=benchmark), height=500)
-        st.plotly_chart(surf, use_container_width=True)
+# --- Statistics -----------------------------------------------------
+m1, m2, m3, m4 = st.columns(4)
+m1.metric("Median final f", f"{np.median(finals):.3g}")
+m2.metric("Best final f", f"{finals.min():.3g}")
+m3.metric("Worst final f", f"{finals.max():.3g}")
+m4.metric(f"Success rate (f < {res['tol']:.0e})", f"{np.mean(finals < res['tol']):.0%}")
 
-    # Fitness table across all benchmarks for x*
-    table_rows = [{"Function": name, "Fitness at x*": fn(best_pos)} for name, fn in BENCHMARKS.items()]
-    df = pd.DataFrame(table_rows).set_index("Function")
-    st.subheader("Fitness of x* across benchmark functions")
-    st.dataframe(df)
+# --- Convergence ----------------------------------------------------
+st.subheader("Convergence over runs")
+it = np.arange(H.shape[1])
+q25, q50, q75 = np.percentile(H, [25, 50, 75], axis=0)
+fig = go.Figure()
+fig.add_trace(go.Scatter(x=np.r_[it, it[::-1]],
+                         y=np.r_[np.maximum(q75, floor), np.maximum(q25, floor)[::-1]],
+                         fill="toself", fillcolor="rgba(37,125,224,0.2)",
+                         line=dict(width=0), hoverinfo="skip", name="25–75th percentile"))
+fig.add_trace(go.Scatter(x=it, y=np.maximum(q50, floor), mode="lines",
+                         line=dict(color="#257de0", width=2), name="median"))
+fig.update_layout(xaxis_title="Iteration", yaxis_title="Best f so far",
+                  yaxis_type="log" if log_y else "linear", height=420,
+                  legend=dict(orientation="h", y=1.08))
+st.plotly_chart(fig, use_container_width=True)
+if log_y:
+    st.caption(f"Values below {floor:g} are drawn at {floor:g}.")
 
-    # Optional Pareto plot
-    df_swarm = None
-    df_pf = None
-    if show_pareto and final_swarm is not None:
-        st.subheader("Pareto Plot (choose 2 objectives)")
-        f_names = list(BENCHMARKS.keys())
-        f1_name = st.selectbox("Objective 1", f_names, index=0, key="pareto_obj1")
-        f2_name = st.selectbox("Objective 2", f_names, index=1, key="pareto_obj2")
+# --- Per-run table --------------------------------------------------
+with st.expander("Per-run results"):
+    df_runs = pd.DataFrame({
+        "seed": [res["seed"] + k for k in range(len(runs))],
+        "final_best_f": finals,
+        "success": finals < res["tol"],
+        "x_best": [np.round(r["best_x"], 6).tolist() for r in runs],
+    })
+    st.dataframe(df_runs, use_container_width=True, hide_index=True)
 
-        # Matplotlib
-        fig_pareto, ax_pareto = plt.subplots()
-        ax_pareto.set_xlabel(f1_name)
-        ax_pareto.set_ylabel(f2_name)
-        F1 = np.array([BENCHMARKS[f1_name](x) for x in final_swarm])
-        F2 = np.array([BENCHMARKS[f2_name](x) for x in final_swarm])
-        pts = np.stack([F1, F2], axis=1)
-        ax_pareto.scatter(pts[:, 0], pts[:, 1], alpha=0.6, label="Swarm")
-        idx = pareto_front(pts)
-        pf = pts[idx]
-        ax_pareto.plot(pf[:, 0], pf[:, 1], lw=2, label="Pareto front")
-        ax_pareto.legend()
-        st.pyplot(fig_pareto)
+# --- Adaptive traces ------------------------------------------------
+if res["adaptive"]:
+    st.subheader("Adaptive parameters (best run)")
+    fig_tr, ax = plt.subplots(figsize=(7, 2.8))
+    for key in ("w", "c1", "c2"):
+        ax.plot(np.arange(1, len(best[key]) + 1), best[key], label=key, lw=1.5)
+    ax.set_xlabel("Iteration")
+    ax.set_ylabel("Value")
+    ax.legend(frameon=False, ncol=3)
+    st.pyplot(fig_tr)
 
-        # Build DataFrames for saving
-        df_swarm = pd.DataFrame({f1_name: F1, f2_name: F2})
-        df_pf = pd.DataFrame({f1_name: pf[:, 0], f2_name: pf[:, 1]})
+# --- Surface --------------------------------------------------------
+if show_surface:
+    st.subheader("Function surface (x1, x2; other coordinates at 0) and final swarm")
+    n_grid = 80
+    g = np.linspace(res["lo"], res["hi"], n_grid)
+    Xg, Yg = np.meshgrid(g, g)
+    pts = np.zeros((n_grid, n_grid, res["dim"]))
+    pts[..., 0], pts[..., 1] = Xg, Yg
+    Z = f(pts)
+    sw = best["swarm"].copy()
+    sw_slice = np.zeros_like(sw)
+    sw_slice[:, :2] = sw[:, :2]
+    surf = go.Figure([
+        go.Surface(z=Z, x=Xg, y=Yg, colorscale="Viridis", opacity=0.85, showscale=False),
+        go.Scatter3d(x=sw[:, 0], y=sw[:, 1], z=f(sw_slice), mode="markers",
+                     marker=dict(size=3, color="white", line=dict(width=1, color="black")),
+                     name="final swarm"),
+        go.Scatter3d(x=[best["best_x"][0]], y=[best["best_x"][1]],
+                     z=[float(f(np.r_[best["best_x"][:2], np.zeros(res["dim"] - 2)]))],
+                     mode="markers", marker=dict(size=6, color="#f47230"), name="best x"),
+    ])
+    surf.update_layout(scene=dict(xaxis_title="x1", yaxis_title="x2", zaxis_title="f"),
+                       height=550, legend=dict(orientation="h"))
+    st.plotly_chart(surf, use_container_width=True)
+    if res["dim"] > 2:
+        st.caption("With more than 2 dimensions the points are shown on the 2D slice, "
+                   "so their height is not their true f.")
 
-        # Plotly
-        if show_plotly:
-            st.subheader("Plotly — Pareto")
-            fig_scatter = px.scatter(df_swarm, x=f1_name, y=f2_name, opacity=0.7, title="Swarm Objectives")
-            fig_pf = go.Figure(fig_scatter)
-            fig_pf.add_trace(go.Scatter(x=df_pf[f1_name], y=df_pf[f2_name], mode="lines+markers", name="Pareto front"))
-            st.plotly_chart(fig_pf, use_container_width=True)
+# --- Cross-benchmark table -----------------------------------------
+df_fit = pd.DataFrame(
+    {"Function": list(BENCHMARKS),
+     "f at best x": [float(fn(best["best_x"])) for fn in BENCHMARKS.values()]}
+)
+with st.expander("Best x evaluated on every benchmark"):
+    st.dataframe(df_fit, use_container_width=True, hide_index=True)
 
-    # --- Save results as CSV ---
-    st.subheader("Save results as CSV")
-    with st.expander("Download CSV files"):
-        # Prepare DataFrames
-        df_hist = pd.DataFrame({"iteration": np.arange(len(history)), "best_f": history})
-        df_tr = pd.DataFrame({
-            "iteration": np.arange(1, len(w_trace)+1),
-            "w": w_trace,
-            "c1": c1_trace,
-            "c2": c2_trace,
-        })
-        # Filenames
-        col_a, col_b = st.columns(2)
-        with col_a:
-            fname_hist = st.text_input("History filename", value="history.csv")
-            fname_tr = st.text_input("Parameter traces filename", value="traces.csv")
-            fname_fit = st.text_input("Fitness table filename", value="fitness.csv")
-        with col_b:
-            fname_swarm = st.text_input("Pareto swarm filename (if available)", value="pareto_swarm.csv")
-            fname_pf = st.text_input("Pareto front filename (if available)", value="pareto_front.csv")
-        # Download buttons
-        st.download_button("Download history CSV", df_hist.to_csv(index=False).encode("utf-8"), file_name=fname_hist, mime="text/csv", key="dl_history") 
-        st.download_button("Download parameter traces CSV", df_tr.to_csv(index=False).encode("utf-8"), file_name=fname_tr, mime="text/csv", key="dl_traces")
-        st.download_button("Download fitness table CSV", df.to_csv(index=False).encode("utf-8"), file_name=fname_fit, mime="text/csv", key="dl_fitness")
-        if df_swarm is not None and df_pf is not None:
-            st.download_button("Download Pareto swarm CSV", df_swarm.to_csv(index=False).encode("utf-8"), file_name=fname_swarm, mime="text/csv", key="dl_swarm")
-            st.download_button("Download Pareto front CSV", df_pf.to_csv(index=False).encode("utf-8"), file_name=fname_pf, mime="text/csv", key="dl_pf")
+# --- Pareto ---------------------------------------------------------
+df_swarm = df_pf = None
+if show_pareto:
+    st.subheader(f"Final swarm in objective space: {obj1} vs {obj2}")
+    if obj1 == obj2:
+        st.info("Pick two different objectives.")
+    else:
+        F = np.column_stack([BENCHMARKS[obj1](best["swarm"]), BENCHMARKS[obj2](best["swarm"])])
+        idx = pareto_front(F)
+        df_swarm = pd.DataFrame({obj1: F[:, 0], obj2: F[:, 1]})
+        df_pf = df_swarm.iloc[idx]
+        fig_p = go.Figure([
+            go.Scatter(x=F[:, 0], y=F[:, 1], mode="markers", name="swarm",
+                       marker=dict(color="#257de0", opacity=0.6)),
+            go.Scatter(x=df_pf[obj1], y=df_pf[obj2], mode="lines+markers",
+                       name="non-dominated", line=dict(color="#f47230", width=2)),
+        ])
+        fig_p.update_layout(xaxis_title=obj1, yaxis_title=obj2, height=420)
+        st.plotly_chart(fig_p, use_container_width=True)
+        st.caption("The swarm optimised one function only; this view shows the trade-off "
+                   "between two functions among its final positions, not a multi-objective PSO.")
 
-    st.markdown("### Best solution (x*)")
-    st.write({"f*": best_fit, "x*": np.array(best_pos).round(6).tolist(), "topology": topology})
+# --- Downloads ------------------------------------------------------
+st.subheader("Download results (CSV)")
+hist_df = pd.DataFrame(H.T, columns=[f"seed_{res['seed'] + k}" for k in range(len(runs))])
+hist_df.insert(0, "iteration", it)
+cols = st.columns(4)
+cols[0].download_button("Convergence, all runs", hist_df.to_csv(index=False), "history.csv", "text/csv")
+cols[1].download_button("Per-run results", df_runs.to_csv(index=False), "runs.csv", "text/csv")
+cols[2].download_button("Best x on all benchmarks", df_fit.to_csv(index=False), "fitness.csv", "text/csv")
+if df_pf is not None:
+    cols[3].download_button("Pareto front", df_pf.to_csv(index=False), "pareto_front.csv", "text/csv")
+
+with st.expander("How to read the results"):
+    st.markdown(HOW_TO)
