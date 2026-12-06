@@ -1,0 +1,11 @@
+name: psoenv
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+  - streamlit
+  - pandas
+  - matplotlib
+  - numpy
+  - plotly
+prefix: /home/carlo/miniforge3/envs/psoenv
