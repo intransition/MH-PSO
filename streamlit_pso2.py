@@ -48,12 +48,52 @@ def griewank(x: np.ndarray) -> np.ndarray:
     return 1.0 + np.sum(x * x, axis=-1) / 4000.0 - np.prod(np.cos(x / np.sqrt(i)), axis=-1)
 
 
+# ------------------------------------------------------------------
+# Applied example: charging an electric vehicle at least cost.
+# Each coordinate x_i in [0, 1] is the charging power in time slot i, as a
+# fraction of the charger's maximum. The number of dimensions sets the number
+# of slots in 24 h (24 dimensions = hourly slots).
+# ------------------------------------------------------------------
+
+PRICE_24 = np.array([0.10] * 6 + [0.18] * 3 + [0.22] * 8 + [0.35] * 4 + [0.18] * 3)  # per kWh, illustrative
+P_MAX = 11.0      # kW, charger power
+E_REQ = 40.0      # kWh needed by the end of the day
+PENALTY = 1.0     # per missing kWh; above the highest price, so under-charging never pays
+
+
+def _slot_prices(n: int) -> Tuple[np.ndarray, float]:
+    slot_h = 24.0 / n
+    t = (np.arange(n) + 0.5) * slot_h
+    return np.interp(t, np.arange(24) + 0.5, PRICE_24), slot_h
+
+
+def ev_charging(x: np.ndarray) -> np.ndarray:
+    price, slot_h = _slot_prices(x.shape[-1])
+    energy = P_MAX * slot_h * x                          # kWh per slot
+    cost = np.sum(energy * price, axis=-1)
+    shortfall = np.maximum(0.0, E_REQ - np.sum(energy, axis=-1))
+    return cost + PENALTY * shortfall
+
+
+def ev_charging_optimum(n: int) -> float:
+    """Exact minimum: fill the cheapest slots first."""
+    price, slot_h = _slot_prices(n)
+    need, cost = E_REQ, 0.0
+    for p in np.sort(price):
+        e = min(need, P_MAX * slot_h)
+        cost, need = cost + e * p, need - e
+        if need <= 0:
+            break
+    return cost + PENALTY * max(need, 0.0)
+
+
 BENCHMARKS: Dict[str, Callable[[np.ndarray], np.ndarray]] = {
     "Sphere": sphere,
     "Rastrigin": rastrigin,
     "Rosenbrock": rosenbrock,
     "Griewank": griewank,
     "Sinusoidal": sinusoidal,
+    "EV charging cost": ev_charging,
 }
 
 # Standard search domains used in the benchmark literature.
@@ -63,16 +103,22 @@ STANDARD_BOUNDS: Dict[str, Tuple[float, float]] = {
     "Rosenbrock": (-5.0, 10.0),
     "Griewank": (-600.0, 600.0),
     "Sinusoidal": (-10.0, 10.0),
+    "EV charging cost": (0.0, 1.0),
 }
 
-# Global minimiser (for the info line) – all have f* = 0.
+# Where the minimum lies (for the info line).
 OPTIMUM_TEXT: Dict[str, str] = {
     "Sphere": "f* = 0 at x = (0, …, 0)",
     "Rastrigin": "f* = 0 at x = (0, …, 0); many regular local minima",
     "Rosenbrock": "f* = 0 at x = (1, …, 1); narrow curved valley",
     "Griewank": "f* = 0 at x = (0, …, 0); ripples visible only at small scale",
     "Sinusoidal": "f* = 0 wherever every x_i = kπ; many global minima",
+    "EV charging cost": "f* = cost of filling the cheapest slots first (use 24 dimensions for hourly slots)",
 }
+
+# Known minimum value, as a function of the number of dimensions.
+F_STAR: Dict[str, Callable[[int], float]] = {name: (lambda n: 0.0) for name in BENCHMARKS}
+F_STAR["EV charging cost"] = ev_charging_optimum
 
 # ------------------------------------------------------------------
 # Pareto utilities (2 objectives, both minimised)
@@ -229,8 +275,8 @@ with st.sidebar.form("pso_form"):
     st.header("Runs")
     n_runs = int(st.number_input("Independent runs (seeds)", min_value=1, max_value=50, value=10))
     seed = int(st.number_input("First seed", min_value=0, value=42))
-    tol = float(st.number_input("Success threshold on f", min_value=0.0, value=1e-4,
-                                format="%.1e", help="A run succeeds if its best f is below this."))
+    tol = float(st.number_input("Success threshold on f − f*", min_value=0.0, value=1e-4,
+                                format="%.1e", help="A run succeeds if its best f is within this of the known minimum f*."))
 
     st.header("Display")
     log_y = st.checkbox("Log scale for f", value=True)
@@ -287,6 +333,8 @@ runs = res["runs"]
 f = BENCHMARKS[res["benchmark"]]
 H = np.vstack([r["history"] for r in runs])               # (runs, iters+1)
 finals = H[:, -1]
+f_star = F_STAR[res["benchmark"]](res["dim"])
+gaps = finals - f_star
 best_k = int(np.argmin(finals))
 best = runs[best_k]
 floor = 1e-16
@@ -303,7 +351,7 @@ m1, m2, m3, m4 = st.columns(4)
 m1.metric("Median final f", f"{np.median(finals):.3g}")
 m2.metric("Best final f", f"{finals.min():.3g}")
 m3.metric("Worst final f", f"{finals.max():.3g}")
-m4.metric(f"Success rate (f < {res['tol']:.0e})", f"{np.mean(finals < res['tol']):.0%}")
+m4.metric(f"Success rate (f − f* < {res['tol']:.0e})", f"{np.mean(gaps < res['tol']):.0%}")
 
 # --- Convergence ----------------------------------------------------
 st.subheader("Convergence over runs")
@@ -328,7 +376,8 @@ with st.expander("Per-run results"):
     df_runs = pd.DataFrame({
         "seed": [res["seed"] + k for k in range(len(runs))],
         "final_best_f": finals,
-        "success": finals < res["tol"],
+        "gap_to_optimum": gaps,
+        "success": gaps < res["tol"],
         "x_best": [np.round(r["best_x"], 6).tolist() for r in runs],
     })
     st.dataframe(df_runs, use_container_width=True, hide_index=True)

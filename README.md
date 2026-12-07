@@ -19,7 +19,8 @@ Then open http://localhost:8501.
 
 ## What it does
 
-- Minimises one of five functions (Sphere, Rastrigin, Rosenbrock, Griewank, Sinusoidal)
+- Minimises one of five test functions (Sphere, Rastrigin, Rosenbrock, Griewank, Sinusoidal)
+  or an applied example (EV charging cost, below)
   in 2 to 30 dimensions, on the function's standard search domain or a custom one.
 - Repeats the optimisation over several seeds and reports the median convergence curve
   with its 25–75 % band, the best, median and worst final values, and the success rate.
@@ -28,6 +29,27 @@ Then open http://localhost:8501.
 - Optionally places the final swarm in a two-objective space (any two benchmarks) and
   marks the non-dominated points.
 - Exports convergence histories and per-run results as CSV.
+
+## Applied example: EV charging cost
+
+`EV charging cost` schedules one electric vehicle's charging over a day at least cost.
+Each coordinate is the charging power in one time slot, as a fraction of the charger's
+11 kW maximum; with 24 dimensions the slots are hourly. The objective is the energy cost
+under an illustrative time-of-use tariff, plus a penalty per kWh missing from the 40 kWh
+required. The exact optimum (fill the cheapest slots first) is known, so the app reports
+each run's gap to it.
+
+With 24 dimensions and the other defaults (200 iterations, 10 seeds), gbest reaches the optimum
+in 3 runs of 10 (median cost 18 % above it), lbest in 9 of 10 (all within 1 %).
+
+### Adding your own objective
+
+1. Write a function that takes an array `x` of shape `(..., dim)` and returns one value
+   per row (`axis=-1`). Map `x` from the search domain to your real decision variables
+   inside the function if they have different ranges.
+2. Express constraints as penalties added to the value.
+3. Register it in `BENCHMARKS`, `STANDARD_BOUNDS` and `OPTIMUM_TEXT`, and in `F_STAR`
+   if the minimum is known.
 
 ## Default parameters
 
